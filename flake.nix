@@ -11,7 +11,7 @@
       mkAniCli = pkgs:
         pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
           pname = "ani-cli";
-          version = "4.14.1-woolw";
+          version = "2026-07-07T173053";
 
           src = ./.;
 

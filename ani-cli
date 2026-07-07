@@ -1,6 +1,6 @@
 #!/bin/sh
 
-version_number="4.14.1"
+version_number="2026-07-07T173053"
 
 # UI
 
@@ -233,6 +233,36 @@ select_quality() {
     episode=$(printf "%s" "$result" | cut -d'>' -f2)
 }
 
+get_aa_crypto() {
+    [ -n "$aa_key_hex" ] && return 0
+    bootstrap="$(curl -s -A "$agent" "https://mkissa.to" | sed -nE 's|.*window\.__aaCrypto=(\{[^}]*\});.*|\1|p')"
+    aa_epoch="$(printf '%s' "$bootstrap" | sed -nE 's|.*"epoch":([0-9]+).*|\1|p')"
+    aa_part_b="$(printf '%s' "$bootstrap" | sed -nE 's|.*"partB":"([^"]*)".*|\1|p')"
+    [ -z "$aa_epoch" ] || [ -z "$aa_part_b" ] && return 1
+    aa_key_hex="$(node -e "
+const m=Buffer.from('b1a9a4d051988f1b1b12dbb747439d9bd64b09ea17835600a7eaa4de87c1ad87','hex');
+const p=Buffer.from('$aa_part_b','base64');
+const k=Buffer.alloc(32);for(let i=0;i<32;i++)k[i]=p[i]^m[i%m.length];
+process.stdout.write(k.toString('hex'));
+    ")" || return 1
+}
+
+gen_aa_req() {
+    # $1 = query hash; requires aa_epoch and aa_key_hex from get_aa_crypto
+    [ -z "$aa_key_hex" ] || [ -z "$aa_epoch" ] && return 1
+    node -e "
+const c=require('crypto');
+const k=Buffer.from('$aa_key_hex','hex');
+const qh='$1';
+const Ff=5*60*1000,ts=Math.floor(Date.now()/Ff)*Ff;
+const iv=c.createHash('sha256').update('$aa_epoch:9:'+qh+':'+ts).digest().slice(0,12);
+const pl=JSON.stringify({v:1,ts,epoch:$aa_epoch,buildId:'9',qh});
+const ci=c.createCipheriv('aes-256-gcm',k,iv);
+let ct=ci.update(pl);ci.final();
+process.stdout.write(Buffer.concat([Buffer.from([1]),iv,ct,ci.getAuthTag()]).toString('base64'));
+    "
+}
+
 process_response() {
     if ! printf '%s' "$1" | grep -q '"tobeparsed"'; then
         printf '%s' "$1"
@@ -245,7 +275,7 @@ process_response() {
     iv="$(dd if="$tmp" bs=1 skip=1 count=12 2>/dev/null | od -A n -t x1 | tr -d ' \n')"
     ctr="${iv}00000002"
     ct_len=$((file_size - 13 - 16))
-    dd if="$tmp" bs=1 skip=13 count="$ct_len" 2>/dev/null | openssl enc -d -aes-256-ctr -K "$allanime_key" -iv "$ctr" -nosalt -nopad 2>/dev/null
+    dd if="$tmp" bs=1 skip=13 count="$ct_len" 2>/dev/null | openssl enc -d -aes-256-ctr -K "$aa_key_hex" -iv "$ctr" -nosalt -nopad 2>/dev/null
     rm -f "$tmp"
 }
 
@@ -296,9 +326,16 @@ get_episode_url() {
 
     query_hash="d405d0edd690624b66baba3068e0edc3ac90f1597d898a1ec8db4e5c43c00fec"
     query_vars="{\"showId\":\"$id\",\"translationType\":\"$mode\",\"episodeString\":\"$ep_no\"}"
-    query_ext="{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"$query_hash\"}}"
 
-    api_resp="$(curl -e "$allanime_refr" -sG -A "$agent" -H "Origin: ${allanime_refr}" "${allanime_api}/api" --data-urlencode "variables=${query_vars}" --data-urlencode "extensions=${query_ext}")"
+    get_aa_crypto
+    aa_req="$(gen_aa_req "$query_hash")"
+    if [ -n "$aa_req" ]; then
+        query_ext="{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"$query_hash\"},\"aaReq\":\"$aa_req\"}"
+    else
+        query_ext="{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"$query_hash\"}}"
+    fi
+
+    api_resp="$(curl -e "$allanime_refr" -sG -A "$agent" -H "Origin: ${allanime_refr}" -H "x-build-id: 9" "${allanime_api}/api" --data-urlencode "variables=${query_vars}" --data-urlencode "extensions=${query_ext}")"
 
     if [ -z "$api_resp" ] || ! printf "%s" "$api_resp" | grep -q "tobeparsed"; then
         api_resp="$(curl -e "$allanime_refr" -s -H "Content-Type: application/json" -X POST "${allanime_api}/api" --data "{\"variables\":{\"showId\":\"$id\",\"translationType\":\"$mode\",\"episodeString\":\"$ep_no\"},\"query\":\"$episode_embed_gql\"}" -A "$agent")"
@@ -492,7 +529,8 @@ agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Firefo
 allanime_refr="https://youtu-chan.com"
 allanime_base="allanime.day"
 allanime_api="https://api.${allanime_base}"
-allanime_key="$(printf '%s' 'Xot36i3lK3:v1' | openssl dgst -sha256 -binary | od -A n -t x1 | tr -d ' \n')"
+aa_epoch=""
+aa_key_hex=""
 mode="${ANI_CLI_MODE:-sub}"
 download_dir="${ANI_CLI_DOWNLOAD_DIR:-.}"
 log_episode="${ANI_CLI_LOG:-1}"
@@ -598,7 +636,7 @@ done
 [ "$use_external_menu" = "1" ] && multi_selection_flag="${ANI_CLI_MULTI_SELECTION:-"-multi-select"}"
 [ "$external_menu_normal_window" = "1" ] && external_menu_args="-normal-window"
 printf "\33[2K\r\033[1;34mChecking dependencies...\033[0m\n"
-dep_ch "curl" "sed" "grep" || true
+dep_ch "curl" "sed" "grep" "node" || true
 case "$(uname -o 2>/dev/null)" in
     *ndroid*) command -v openssl >/dev/null || die 'Program "openssl" not found. On Termux, install with: pkg install openssl-tool' ;;
     *) dep_ch "openssl" || true ;;
