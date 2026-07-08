@@ -1,6 +1,6 @@
 #!/bin/sh
 
-version_number="2026-07-07T173053"
+version_number="2026-07-08T201601"
 
 # UI
 
@@ -240,23 +240,25 @@ get_aa_crypto() {
     aa_part_b="$(printf '%s' "$bootstrap" | sed -nE 's|.*"partB":"([^"]*)".*|\1|p')"
     [ -z "$aa_epoch" ] || [ -z "$aa_part_b" ] && return 1
     aa_key_hex="$(node -e "
-const m=Buffer.from('b1a9a4d051988f1b1b12dbb747439d9bd64b09ea17835600a7eaa4de87c1ad87','hex');
+const m=Buffer.from('5ddc3a1ac04f5b0ae3f33bce61f78e4c209bb2a850d9c5d7dad9c2706d99a34d','hex');
 const p=Buffer.from('$aa_part_b','base64');
 const k=Buffer.alloc(32);for(let i=0;i<32;i++)k[i]=p[i]^m[i%m.length];
 process.stdout.write(k.toString('hex'));
     ")" || return 1
+    aa_build_id=11
 }
 
 gen_aa_req() {
-    # $1 = query hash; requires aa_epoch and aa_key_hex from get_aa_crypto
+    # $1 = query hash; requires aa_epoch, aa_key_hex, aa_build_id from get_aa_crypto
     [ -z "$aa_key_hex" ] || [ -z "$aa_epoch" ] && return 1
     node -e "
 const c=require('crypto');
 const k=Buffer.from('$aa_key_hex','hex');
 const qh='$1';
+const bid='$aa_build_id';
 const Ff=5*60*1000,ts=Math.floor(Date.now()/Ff)*Ff;
-const iv=c.createHash('sha256').update('$aa_epoch:9:'+qh+':'+ts).digest().slice(0,12);
-const pl=JSON.stringify({v:1,ts,epoch:$aa_epoch,buildId:'9',qh});
+const iv=c.createHash('sha256').update('$aa_epoch:'+bid+':'+qh+':'+ts).digest().slice(0,12);
+const pl=JSON.stringify({v:1,ts,epoch:$aa_epoch,buildId:bid,qh});
 const ci=c.createCipheriv('aes-256-gcm',k,iv);
 let ct=ci.update(pl);ci.final();
 process.stdout.write(Buffer.concat([Buffer.from([1]),iv,ct,ci.getAuthTag()]).toString('base64'));
@@ -335,7 +337,7 @@ get_episode_url() {
         query_ext="{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"$query_hash\"}}"
     fi
 
-    api_resp="$(curl -e "$allanime_refr" -sG -A "$agent" -H "Origin: ${allanime_refr}" -H "x-build-id: 9" "${allanime_api}/api" --data-urlencode "variables=${query_vars}" --data-urlencode "extensions=${query_ext}")"
+    api_resp="$(curl -e "$allanime_refr" -sG -A "$agent" -H "Origin: ${allanime_refr}" -H "x-build-id: ${aa_build_id:-11}" "${allanime_api}/api" --data-urlencode "variables=${query_vars}" --data-urlencode "extensions=${query_ext}")"
 
     if [ -z "$api_resp" ] || ! printf "%s" "$api_resp" | grep -q "tobeparsed"; then
         api_resp="$(curl -e "$allanime_refr" -s -H "Content-Type: application/json" -X POST "${allanime_api}/api" --data "{\"variables\":{\"showId\":\"$id\",\"translationType\":\"$mode\",\"episodeString\":\"$ep_no\"},\"query\":\"$episode_embed_gql\"}" -A "$agent")"
