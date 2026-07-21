@@ -1,6 +1,6 @@
 #!/bin/sh
 
-version_number="2026-07-19T134253"
+version_number="2026-07-21T175717"
 
 # UI
 
@@ -259,8 +259,8 @@ get_aa_crypto() {
         done
     fi
     # Fall back to last known-good values
-    aa_mask_hex="${aa_mask_hex:-b5aa3f32a24c324a81e3ab5b35d35f9111ca1c39eb26d40a1ad76a37c5d956b9}"
-    aa_build_id="${aa_build_id:-45}"
+    aa_mask_hex="${aa_mask_hex:-a39b86dbbcf57f884f3e9074969e7fe26656c74012e4545605896621ffa441c1}"
+    aa_build_id="${aa_build_id:-63}"
     aa_key_hex="$(node -e "
 const m=Buffer.from('$aa_mask_hex','hex');
 const p=Buffer.from('$aa_part_b','base64');
@@ -367,7 +367,9 @@ get_episode_url() {
         query_ext="{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"$query_hash\"}}"
     fi
 
-    api_resp="$(curl -e "$allanime_refr" -sG -A "$agent" -H "Origin: ${allanime_refr}" -H "x-build-id: ${aa_build_id:-20}" "${allanime_api}/api" --data-urlencode "variables=${query_vars}" --data-urlencode "extensions=${query_ext}")"
+    # The aaReq crypto is bound to the mkissa.to origin — api.mkissa.net returns
+    # AA_CRYPTO_STALE for any other Origin, so send that regardless of the CDN referer.
+    api_resp="$(curl -e "$allanime_refr" -sG -A "$agent" -H "Origin: ${allanime_origin}" -H "x-build-id: ${aa_build_id:-63}" "${allanime_api}/api" --data-urlencode "variables=${query_vars}" --data-urlencode "extensions=${query_ext}")"
 
     if [ -z "$api_resp" ] || ! printf "%s" "$api_resp" | grep -q "tobeparsed"; then
         api_resp="$(curl -e "$allanime_refr" -s -H "Content-Type: application/json" -X POST "${allanime_api}/api" --data "{\"variables\":{\"showId\":\"$id\",\"translationType\":\"$mode\",\"episodeString\":\"$ep_no\"},\"query\":\"$episode_embed_gql\"}" -A "$agent")"
@@ -559,8 +561,13 @@ play() {
 # setup
 agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Firefox/150.0"
 allanime_refr="https://youtu-chan.com"
+# allanime_base is the embed/clock host (VITE_episodeIframeHead in the site
+# bundle); allanime_api is the GraphQL backend. These diverged in 2026-07: the
+# signed episode query now only validates on api.mkissa.net — api.allanime.day
+# returns AA_CRYPTO_STALE even for a correctly signed request.
 allanime_base="allanime.day"
-allanime_api="https://api.${allanime_base}"
+allanime_api="https://api.mkissa.net"
+allanime_origin="https://mkissa.to"
 # static content key used to decrypt the "tobeparsed" source blob (distinct
 # from the per-request aaReq signing key derived in get_aa_crypto)
 allanime_key="$(printf '%s' 'Xot36i3lK3:v1' | openssl dgst -sha256 -binary | od -A n -t x1 | tr -d ' \n')"
