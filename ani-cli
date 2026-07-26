@@ -1,6 +1,6 @@
 #!/bin/sh
 
-version_number="2026-07-23T172626"
+version_number="2026-07-26T171027"
 
 # UI
 
@@ -249,13 +249,16 @@ get_aa_crypto() {
         _chunks="$(curl -s -A "$agent" "$_app_url" | grep -oE '"[.][.]/chunks/[A-Za-z0-9_.-]+\.js"' | tr -d '"')"
         for _chunk in $_chunks; do
             _js="$(curl -s -A "$agent" "${_cdn}/${_chunk#../}")"
-            # The mask/buildId pair has shipped in two shapes; try both:
-            #   Ju="<64-hex mask>",sr=_t(483)!=="string"?"20":""      (mask plain, buildId gated)
-            #   Ba=ht(383)!=="string"?"<64-hex mask>":"",ln="64"      (mask gated, buildId plain)
+            # The mask/buildId pair has shipped in three shapes; try all:
+            #   Ju="<64-hex mask>",sr=_t(483)!=="string"?"20":""            (mask plain, buildId gated)
+            #   Ba=ht(383)!=="string"?"<64-hex mask>":"",ln="64"            (mask gated, buildId plain)
+            #   Ha=yt(421)!=="string"?"<64-hex mask>":"",pr=yt(421)!=="string"?"70":""  (both gated)
             _match="$(printf '%s' "$_js" | grep -oE \
                 '[0-9a-f]{64}",[A-Za-z0-9_$]+=[A-Za-z0-9_$]+[(][0-9]+[)]!=="string"\?"[0-9]{1,3}"' | head -1)"
             [ -z "$_match" ] && _match="$(printf '%s' "$_js" | grep -oE \
                 '!=="string"\?"[0-9a-f]{64}":"",[A-Za-z0-9_$]+="[0-9]{1,3}"' | head -1)"
+            [ -z "$_match" ] && _match="$(printf '%s' "$_js" | grep -oE \
+                '[0-9a-f]{64}":"",[A-Za-z0-9_$]+=[A-Za-z0-9_$]+[(][0-9]+[)]!=="string"\?"[0-9]{1,3}"' | head -1)"
             [ -z "$_match" ] && continue
             aa_mask_hex="$(printf '%s' "$_match" | grep -oE '[0-9a-f]{64}')"
             aa_build_id="$(printf '%s' "$_match" | grep -oE '"[0-9]{1,3}"$' | tr -d '"')"
@@ -263,8 +266,8 @@ get_aa_crypto() {
         done
     fi
     # Fall back to last known-good values
-    aa_mask_hex="${aa_mask_hex:-70bb5e6260e19a806b3609dc0b6eb718899b09edbd0c23703a5de00e544de128}"
-    aa_build_id="${aa_build_id:-64}"
+    aa_mask_hex="${aa_mask_hex:-70c93af3f266f2f94b9a8a5373e5c8a07d6114759d1516a44b845dd29aec7ab5}"
+    aa_build_id="${aa_build_id:-70}"
     aa_key_hex="$(node -e "
 const m=Buffer.from('$aa_mask_hex','hex');
 const p=Buffer.from('$aa_part_b','base64');
