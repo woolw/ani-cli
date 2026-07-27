@@ -1,6 +1,6 @@
 #!/bin/sh
 
-version_number="2026-07-26T171027"
+version_number="2026-07-27T160452"
 
 # UI
 
@@ -233,64 +233,175 @@ select_quality() {
     episode=$(printf "%s" "$result" | cut -d'>' -f2)
 }
 
-get_aa_crypto() {
-    [ -n "$aa_key_hex" ] && return 0
+# AllAnime's crypto bootstrap moved from a `window.__aaCrypto` blob embedded
+# in the mkissa.to landing page HTML into a signed `/client-crypto/v1/bootstrap`
+# request, and the per-buildId "mask" used to derive keys is no longer a bare
+# hex string in the JS bundle — it's assembled at runtime from an obfuscated
+# table. Re-deriving that by hand each time it rotates is a losing game, so
+# instead we locate the CDN chunk that contains this logic and run it for
+# real in Node (see aa_sign_driver below), rather than reimplementing it.
+find_aa_crypto_chunk() {
+    [ -n "$aa_chunk_file" ] && [ -s "$aa_chunk_file" ] && return 0
     _page="$(curl -s -A "$agent" "https://mkissa.to")"
-    bootstrap="$(printf '%s' "$_page" | sed -nE 's|.*window\.__aaCrypto=(\{[^}]*\});.*|\1|p')"
-    aa_epoch="$(printf '%s' "$bootstrap" | sed -nE 's|.*"epoch":([0-9]+).*|\1|p')"
-    aa_part_b="$(printf '%s' "$bootstrap" | sed -nE 's|.*"partB":"([^"]*)".*|\1|p')"
-    [ -z "$aa_epoch" ] || [ -z "$aa_part_b" ] && return 1
-    # Dynamically extract mask + buildId from the app JS bundle. The CDN host
-    # (cdn.mkissa.net, previously cdn.allanime.day) is derived from the page so
-    # a host change doesn't require a code change.
     _app_url="$(printf '%s' "$_page" | grep -oE 'https://[A-Za-z0-9_.-]+/all/mk/_app/immutable/entry/app\.[A-Za-z0-9_.-]+\.js' | head -1)"
-    if [ -n "$_app_url" ]; then
-        _cdn="${_app_url%/entry/*}"
-        _chunks="$(curl -s -A "$agent" "$_app_url" | grep -oE '"[.][.]/chunks/[A-Za-z0-9_.-]+\.js"' | tr -d '"')"
-        for _chunk in $_chunks; do
-            _js="$(curl -s -A "$agent" "${_cdn}/${_chunk#../}")"
-            # The mask/buildId pair has shipped in three shapes; try all:
-            #   Ju="<64-hex mask>",sr=_t(483)!=="string"?"20":""            (mask plain, buildId gated)
-            #   Ba=ht(383)!=="string"?"<64-hex mask>":"",ln="64"            (mask gated, buildId plain)
-            #   Ha=yt(421)!=="string"?"<64-hex mask>":"",pr=yt(421)!=="string"?"70":""  (both gated)
-            _match="$(printf '%s' "$_js" | grep -oE \
-                '[0-9a-f]{64}",[A-Za-z0-9_$]+=[A-Za-z0-9_$]+[(][0-9]+[)]!=="string"\?"[0-9]{1,3}"' | head -1)"
-            [ -z "$_match" ] && _match="$(printf '%s' "$_js" | grep -oE \
-                '!=="string"\?"[0-9a-f]{64}":"",[A-Za-z0-9_$]+="[0-9]{1,3}"' | head -1)"
-            [ -z "$_match" ] && _match="$(printf '%s' "$_js" | grep -oE \
-                '[0-9a-f]{64}":"",[A-Za-z0-9_$]+=[A-Za-z0-9_$]+[(][0-9]+[)]!=="string"\?"[0-9]{1,3}"' | head -1)"
-            [ -z "$_match" ] && continue
-            aa_mask_hex="$(printf '%s' "$_match" | grep -oE '[0-9a-f]{64}')"
-            aa_build_id="$(printf '%s' "$_match" | grep -oE '"[0-9]{1,3}"$' | tr -d '"')"
-            break
-        done
-    fi
-    # Fall back to last known-good values
-    aa_mask_hex="${aa_mask_hex:-70c93af3f266f2f94b9a8a5373e5c8a07d6114759d1516a44b845dd29aec7ab5}"
-    aa_build_id="${aa_build_id:-70}"
-    aa_key_hex="$(node -e "
-const m=Buffer.from('$aa_mask_hex','hex');
-const p=Buffer.from('$aa_part_b','base64');
-const k=Buffer.alloc(32);for(let i=0;i<32;i++)k[i]=p[i]^m[i%m.length];
-process.stdout.write(k.toString('hex'));
-    ")" || return 1
+    [ -z "$_app_url" ] && return 1
+    _cdn="${_app_url%/entry/*}"
+    _chunks="$(curl -s -A "$agent" "$_app_url" | grep -oE '"[.][.]/chunks/[A-Za-z0-9_.-]+\.js"' | tr -d '"')"
+    for _chunk in $_chunks; do
+        _js="$(curl -s -A "$agent" "${_cdn}/${_chunk#../}")"
+        if printf '%s' "$_js" | grep -q 'client-crypto/v1/bootstrap'; then
+            aa_chunk_file="$(mktemp)"
+            printf '%s' "$_js" >"$aa_chunk_file"
+            return 0
+        fi
+    done
+    return 1
 }
 
-gen_aa_req() {
-    # $1 = query hash; requires aa_epoch, aa_key_hex, aa_build_id from get_aa_crypto
-    [ -z "$aa_key_hex" ] || [ -z "$aa_epoch" ] && return 1
-    node -e "
-const c=require('crypto');
-const k=Buffer.from('$aa_key_hex','hex');
-const qh='$1';
-const bid='$aa_build_id';
-const Ff=5*60*1000,ts=Math.floor(Date.now()/Ff)*Ff;
-const iv=c.createHash('sha256').update('$aa_epoch:'+bid+':'+qh+':'+ts).digest().slice(0,12);
-const pl=JSON.stringify({v:1,ts,epoch:$aa_epoch,buildId:bid,qh});
-const ci=c.createCipheriv('aes-256-gcm',k,iv);
-let ct=ci.update(pl);ci.final();
-process.stdout.write(Buffer.concat([Buffer.from([1]),iv,ct,ci.getAuthTag()]).toString('base64'));
-    "
+# Strips the chunk's ESM import/export wrapper (so it can run as a plain
+# Node script) and drives its own signing/decrypt functions to fetch and
+# decrypt the episode sourceUrls query, exactly as the site's own client
+# does. Only the pure crypto helpers in the chunk are ever exercised —
+# imported framework bindings are replaced with a no-op stub.
+aa_sign_driver() {
+    cat <<'AA_NODE_EOF'
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+
+const [, , chunkFile, apiBase, origin, referer, agent, showId, mode, epNo, queryHash] = process.argv;
+
+function fail(msg) {
+    process.stderr.write('aa_sign: ' + msg + '\n');
+    process.exit(1);
+}
+
+let raw;
+try {
+    raw = fs.readFileSync(chunkFile, 'utf8');
+} catch (e) {
+    fail('cannot read chunk file: ' + e.message);
+}
+
+function transform(src) {
+    src = src.replace(/import\{([^}]*)\}from"\.\/[A-Za-z0-9_.\-]+\.js";?/g, (_, names) => {
+        const pairs = names.split(',').map((p) => {
+            p = p.trim();
+            const m = p.match(/^(\S+)\s+as\s+(\S+)$/);
+            return m ? m[1] + ':' + m[2] : p;
+        });
+        return 'const {' + pairs.join(',') + '} = globalThis.__AA_STUB_SRC;';
+    });
+    const idx = src.lastIndexOf('export{');
+    if (idx !== -1) src = src.slice(0, idx);
+    src = src.replace(/import\.meta\.url/g, JSON.stringify('file:///stub.js'));
+    src = src.replace(/import\.meta/g, '({url:"file:///stub.js"})');
+    return src;
+}
+
+const transformed =
+    transform(raw) +
+    '\nglobalThis.__aa_Hg = typeof Hg !== "undefined" ? Hg : null;' +
+    '\nglobalThis.__aa_tw = typeof tw !== "undefined" ? tw : null;' +
+    '\nglobalThis.__aa_vf = typeof vf !== "undefined" ? vf : null;' +
+    '\nglobalThis.__aa_ir = typeof ir !== "undefined" ? ir : null;\n';
+
+const tmpFile = path.join(os.tmpdir(), 'ani-cli-aa-' + process.pid + '.cjs');
+fs.writeFileSync(tmpFile, transformed);
+
+const stub = new Proxy(function stub() { return stub; }, {
+    get(t, p) { return p in t ? t[p] : stub; },
+    construct() { return {}; },
+});
+globalThis.__AA_STUB_SRC = new Proxy({}, { get: () => stub });
+
+globalThis.window = globalThis;
+globalThis.location = { href: referer, origin: origin, hostname: new URL(origin).hostname, protocol: 'https:' };
+globalThis.window.location = globalThis.location;
+globalThis.localStorage = {
+    _d: {},
+    getItem(k) { return Object.prototype.hasOwnProperty.call(this._d, k) ? this._d[k] : null; },
+    setItem(k, v) { this._d[k] = String(v); },
+    removeItem(k) { delete this._d[k]; },
+};
+globalThis.document = {
+    getElementsByTagName() { return []; },
+    querySelector() { return null; },
+    createElement() { return { setAttribute() {}, addEventListener() {} }; },
+    currentScript: null,
+};
+
+const realFetch = globalThis.fetch.bind(globalThis);
+globalThis.fetch = (url, opts) => {
+    const controller = new AbortController();
+    const t = setTimeout(() => controller.abort(), 15000);
+    return realFetch(url, Object.assign({}, opts, { signal: controller.signal })).finally(() => clearTimeout(t));
+};
+
+try {
+    require(tmpFile);
+} catch (e) {
+    try { fs.unlinkSync(tmpFile); } catch {}
+    fail('chunk load failed: ' + (e && e.stack || e));
+}
+try { fs.unlinkSync(tmpFile); } catch {}
+
+if (!globalThis.__aa_Hg || !globalThis.__aa_tw) fail('signing functions not found in chunk');
+
+const episodeQuery =
+    'query ($showId: String!, $translationType: VaildTranslationTypeEnumType!, $episodeString: String!) { episode( showId: $showId translationType: $translationType episodeString: $episodeString ) { episodeString sourceUrls }}';
+
+(async () => {
+    try {
+        const ext = await globalThis.__aa_Hg(episodeQuery, queryHash, {});
+        const vars = { showId: showId, translationType: mode, episodeString: epNo };
+        const url =
+            apiBase +
+            '/api?variables=' +
+            encodeURIComponent(JSON.stringify(vars)) +
+            '&extensions=' +
+            encodeURIComponent(JSON.stringify(ext));
+        const res = await globalThis.fetch(url, {
+            method: 'GET',
+            headers: {
+                Origin: origin,
+                Referer: referer,
+                'x-build-id': String(globalThis.__aa_ir || ''),
+                'User-Agent': agent,
+            },
+        });
+        let body = await res.text();
+        let json = null;
+        try { json = JSON.parse(body); } catch {}
+        if (json && json.errors && /PersistedQueryNotFound/i.test(JSON.stringify(json.errors))) {
+            const res2 = await globalThis.fetch(apiBase + '/api', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Origin: origin,
+                    Referer: referer,
+                    'x-build-id': String(globalThis.__aa_ir || ''),
+                    'User-Agent': agent,
+                },
+                body: JSON.stringify({ query: episodeQuery, variables: vars, extensions: ext }),
+            });
+            body = await res2.text();
+            try { json = JSON.parse(body); } catch { json = null; }
+        }
+        if (json && json.data && json.data.tobeparsed) {
+            const lane = globalThis.__aa_vf ? globalThis.__aa_vf(episodeQuery) : null;
+            const dec = await globalThis.__aa_tw(json.data.tobeparsed, lane);
+            process.stdout.write(JSON.stringify(dec));
+        } else {
+            process.stdout.write(body);
+        }
+        process.exit(0);
+    } catch (e) {
+        fail('request failed: ' + (e && e.stack || e));
+    }
+})();
+AA_NODE_EOF
 }
 
 process_response() {
@@ -305,15 +416,11 @@ process_response() {
     iv="$(dd if="$tmp" bs=1 skip=1 count=12 2>/dev/null | od -A n -t x1 | tr -d ' \n')"
     ctr="${iv}00000002"
     ct_len=$((file_size - 13 - 16))
-    # The blob is AES-256-GCM (decrypted here as CTR with the keystream counter
-    # starting at 2, which is the GCM counter for the first payload block).
-    # AllAnime now binds the episode response to the per-session aaReq key
-    # (aa_key_hex, mask XOR partB), so try that first; fall back to the static
-    # content key (allanime_key) for older/unsigned responses.
-    _dec="$(dd if="$tmp" bs=1 skip=13 count="$ct_len" 2>/dev/null | openssl enc -d -aes-256-ctr -K "${aa_key_hex:-$allanime_key}" -iv "$ctr" -nosalt -nopad 2>/dev/null)"
-    if ! printf '%s' "$_dec" | grep -q 'sourceUrl'; then
-        _dec="$(dd if="$tmp" bs=1 skip=13 count="$ct_len" 2>/dev/null | openssl enc -d -aes-256-ctr -K "$allanime_key" -iv "$ctr" -nosalt -nopad 2>/dev/null)"
-    fi
+    # This only runs on the legacy plain-POST fallback (the primary path is
+    # already-decrypted by aa_sign_driver). The blob is AES-256-GCM, decrypted
+    # here as CTR with the keystream counter starting at 2 (the GCM counter
+    # for the first payload block), using the static content key.
+    _dec="$(dd if="$tmp" bs=1 skip=13 count="$ct_len" 2>/dev/null | openssl enc -d -aes-256-ctr -K "$allanime_key" -iv "$ctr" -nosalt -nopad 2>/dev/null)"
     printf '%s' "$_dec"
     rm -f "$tmp"
 }
@@ -364,21 +471,16 @@ get_episode_url() {
     episode_embed_gql='query ($showId: String!, $translationType: VaildTranslationTypeEnumType!, $episodeString: String!) { episode( showId: $showId translationType: $translationType episodeString: $episodeString ) { episodeString sourceUrls }}'
 
     query_hash="d405d0edd690624b66baba3068e0edc3ac90f1597d898a1ec8db4e5c43c00fec"
-    query_vars="{\"showId\":\"$id\",\"translationType\":\"$mode\",\"episodeString\":\"$ep_no\"}"
 
-    get_aa_crypto
-    aa_req="$(gen_aa_req "$query_hash")"
-    if [ -n "$aa_req" ]; then
-        query_ext="{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"$query_hash\"},\"aaReq\":\"$aa_req\"}"
-    else
-        query_ext="{\"persistedQuery\":{\"version\":1,\"sha256Hash\":\"$query_hash\"}}"
+    # The signing/bootstrap flow runs as if it were the mkissa.to page itself,
+    # so it needs an mkissa.to referer here — $allanime_refr is youtu-chan.com
+    # (used elsewhere for embed hosts) and would produce an invalid signature.
+    api_resp=""
+    if find_aa_crypto_chunk; then
+        api_resp="$(aa_sign_driver | node - "$aa_chunk_file" "$allanime_api" "$allanime_origin" "${allanime_origin}/" "$agent" "$id" "$mode" "$ep_no" "$query_hash" 2>/dev/null)"
     fi
 
-    # The aaReq crypto is bound to the mkissa.to origin — api.mkissa.net returns
-    # AA_CRYPTO_STALE for any other Origin, so send that regardless of the CDN referer.
-    api_resp="$(curl -e "$allanime_refr" -sG -A "$agent" -H "Origin: ${allanime_origin}" -H "x-build-id: ${aa_build_id:-64}" "${allanime_api}/api" --data-urlencode "variables=${query_vars}" --data-urlencode "extensions=${query_ext}")"
-
-    if [ -z "$api_resp" ] || ! printf "%s" "$api_resp" | grep -q "tobeparsed"; then
+    if [ -z "$api_resp" ] || ! printf "%s" "$api_resp" | grep -q "sourceUrl"; then
         api_resp="$(curl -e "$allanime_refr" -s -H "Content-Type: application/json" -X POST "${allanime_api}/api" --data "{\"variables\":{\"showId\":\"$id\",\"translationType\":\"$mode\",\"episodeString\":\"$ep_no\"},\"query\":\"$episode_embed_gql\"}" -A "$agent")"
     fi
 
@@ -575,11 +677,11 @@ allanime_refr="https://youtu-chan.com"
 allanime_base="allanime.day"
 allanime_api="https://api.mkissa.net"
 allanime_origin="https://mkissa.to"
-# static content key used to decrypt the "tobeparsed" source blob (distinct
-# from the per-request aaReq signing key derived in get_aa_crypto)
+# static content key used to decrypt the "tobeparsed" source blob on the
+# legacy plain-POST fallback path (the primary path, aa_sign_driver, uses
+# its own per-session key derived from the site's JS bundle)
 allanime_key="$(printf '%s' 'Xot36i3lK3:v1' | openssl dgst -sha256 -binary | od -A n -t x1 | tr -d ' \n')"
-aa_epoch=""
-aa_key_hex=""
+aa_chunk_file=""
 mode="${ANI_CLI_MODE:-sub}"
 download_dir="${ANI_CLI_DOWNLOAD_DIR:-.}"
 log_episode="${ANI_CLI_LOG:-1}"
