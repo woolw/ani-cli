@@ -11,19 +11,20 @@
       mkAniCli = pkgs:
         pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
           pname = "ani-cli";
-          version = "2026-07-27T173432";
+          version = "2026-08-01T174108";
 
           src = ./.;
 
           nativeBuildInputs = [ pkgs.makeWrapper ];
 
-          # tools the script shells out to directly (curl, sed, grep, openssl
-          # for the AES decryption, ffmpeg/aria2 for downloads)
+          # tools the script shells out to directly (curl/curl-impersonate for
+          # the anidb.app + Cloudflare fallback chain, ffmpeg/aria2 for
+          # downloads)
           runtimeInputs = with pkgs; [
-            openssl
             gnugrep
             gnused
             curl
+            curl-impersonate
             fzf
             ffmpeg
             aria2
