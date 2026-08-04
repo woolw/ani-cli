@@ -1,0 +1,53 @@
+name: ani-cli checks
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    paths:
+      - "ani-cli"
+
+jobs:
+  sh-checker:
+    name: Shellcheck + Shfmt
+    runs-on: docker
+    container:
+      image: nixos/nix:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure Nix
+        run: echo "experimental-features = nix-command flakes" >> /etc/nix/nix.conf
+
+      - name: shellcheck
+        run: nix run nixpkgs#shellcheck -- -s sh -o all -e 2250 ani-cli
+
+      - name: shfmt
+        run: nix run nixpkgs#shfmt -- -i 4 -ci -d ani-cli
+
+  check-exec:
+    name: Executable Bit
+    runs-on: docker
+    container:
+      image: nixos/nix:latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: test -x ./ani-cli
+
+  check-no-awk:
+    name: No Awk Allowed
+    runs-on: docker
+    container:
+      image: nixos/nix:latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: '! grep awk ./ani-cli'
+
+  check-no-wget:
+    name: No Wget Allowed
+    runs-on: docker
+    container:
+      image: nixos/nix:latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: '! grep wget ./ani-cli'
