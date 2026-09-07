@@ -11,7 +11,7 @@
       mkAniCli = pkgs:
         pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
           pname = "ani-cli";
-          version = "2026-08-01T174108";
+          version = "2026-09-07T190212";
 
           src = ./.;
 
@@ -63,7 +63,7 @@
           pkgs = import nixpkgs { inherit system; };
         in {
           default = pkgs.mkShell {
-            packages = (mkAniCli pkgs).runtimeInputs ++ [ pkgs.mpv ];
+            packages = (mkAniCli pkgs).runtimeInputs ++ [ pkgs.mpv pkgs.git ];
           };
         });
     };

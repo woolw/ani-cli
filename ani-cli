@@ -1,6 +1,6 @@
 #!/bin/sh
 
-version_number="2026-08-01T174108"
+version_number="2026-09-07T190212"
 
 # UI
 
@@ -67,6 +67,8 @@ help_info() {
         Specify the video quality
       -v, --vlc
         Use VLC to play the video
+      -p, --player
+        Specify the player to use (mpv, vlc, or iina)
       -V, --version
         Show the version of the script
       -h, --help
@@ -144,54 +146,88 @@ dep_ch_failover() {
 cleanup() {
     tput sgr0               # clears colors
     rm -f "${histfile}.new" # remove temp logfile
+    rm -f "$subfile"        # remove temp subtitle file
 }
 
 # SCRAPING
 
 #shellcheck disable=SC2086
-anidb_curl() {
+yomi_curl() {
     $curl_exe -sL -A "$agent" --max-time 10 $cipher_flag "$@"
 }
 
+# AniList rejects requests with no Referer (returns a fake "API disabled" error page)
+anilist_curl() {
+    yomi_curl -H "Content-Type: application/json" -H "Referer: https://yomi.to/" "$@"
+}
+
 # search the query and give results. format is (id \t name)
-anidb_search() {
+yomi_search() {
+    _q="$(printf "%s" "$1" | sed 's|\\|\\\\|g; s|"|\\"|g')"
     #shellcheck disable=SC2059
-    _page="$(anidb_curl "$(printf "$search_api" "$1")" | tr '\n' ' ' | sed 's|<a href|\n<a href|g')"
+    _page="$(anilist_curl --data "$(printf "$search_query" "$_q")" "$anilist_api")"
     if printf "%s" "$_page" | grep -qi "Just a moment"; then
         [ "$curl_exe" = "curl" ] && die "Blocked by cloudflare. Try installing curl-impersonate"
         die "Blocked by cloudflare."
     fi
-    printf "%s" "$_page" | sed -nE 's|.*anime/([a-z0-9-]+-[0-9]+)".*alt="([^"]+)".*|\1\t\2|p' | sed -e "s|&#039;|'|g" -e 's|&quot;|"|g'
+    if printf "%s" "$_page" | grep -q '"errors"'; then
+        die "AniList API error: $(printf "%s" "$_page" | sed -nE 's|.*"message":"([^"]*)".*|\1|p')"
+    fi
+    printf "%s" "$_page" | sed 's|},{"id"|}\n{"id"|g' | sed -nE 's|.*"id":([0-9]+),"title":\{"userPreferred":"([^"]*)"\}.*|\1\t\2|p' | sed -e 's|\\"|"|g'
 }
 
 # extract mal_id and seasons metadata
-anidb_desc() {
+yomi_desc() {
     #shellcheck disable=SC2059
-    _page="$(anidb_curl "$(printf "$desc_api" "$1")" | tr '\n' ' ' | sed 's|<a href|\n<a href|g')"
-    mal_id="$(printf "%s" "$_page" | sed -nE 's|.*https://myanimelist.net/anime/([0-9]+)/.*|\1|p')"
-    seasons="$(printf "%s" "$_page" | sed -n '/>Seasons</,/>Details</p' | sed -nE 's|.*anime/([^"]+-[0-9]+)"[^>]*title="([^"]+)".*|\1\t\2|p' | sed -e "s|&#039;|'|g")"
+    _page="$(anilist_curl --data "$(printf "$desc_query" "$1")" "$anilist_api")"
+    mal_id="$(printf "%s" "$_page" | sed -nE 's|.*"idMal":([0-9]+).*|\1|p')"
+    seasons="$(printf "%s" "$_page" | sed 's|},{"relationType"|}\n{"relationType"|g' | sed -nE 's#.*"relationType":"(PREQUEL|SEQUEL)","node":\{"id":([0-9]+),"title":\{"userPreferred":"([^"]*)"\},"type":"ANIME"\}.*#\2\t\3#p' | sed -e 's|\\"|"|g')"
     [ -n "$seasons" ] && seasons_option="\nchange_season"
 }
 
-# get the episodes list of the selected anime. format is (id \t ep_no)
-anidb_episodes() {
+# get the released episode numbers of the selected anime, one per line
+yomi_episodes() {
     #shellcheck disable=SC2059
-    _page="$(anidb_curl "$(printf "$episodes_api" "${1##*-}")")"
-    printf "%s" "$_page" | sed 's|},{|}\n{|g' | sed -nE 's|.*"id":([0-9]+).*"number":([0-9]+).*|\1\t\2|p'
+    _page="$(anilist_curl --data "$(printf "$episodes_query" "$1")" "$anilist_api")"
+    _total="$(printf "%s" "$_page" | sed -nE 's|.*"episodes":([0-9]+).*|\1|p')"
+    _next="$(printf "%s" "$_page" | sed -nE 's|.*"nextAiringEpisode":\{"episode":([0-9]+).*|\1|p')"
+    if [ -n "$_next" ]; then
+        _released=$((_next - 1))
+    else
+        _released="$_total"
+    fi
+    [ -z "$_released" ] && return 1
+    _i=1
+    while [ "$_i" -le "$_released" ]; do
+        printf "%s\n" "$_i"
+        _i=$((_i + 1))
+    done
 }
 
-# extract the individual m3u8 links from response of embed urls
-anidb_m3u8() {
-    _ep_id=$(printf "%s" "$episode_maps" | sed -nE "s|^([0-9]+)\t${1}$|\1|p")
-    _lang="jpn"
-    [ "$2" = "dub" ] && _lang="eng"
-    #shellcheck disable=SC2059
-    _page="$(anidb_curl "$(printf "$m3u8_api" "${_ep_id}")")"
-    _embed="$(printf "%s" "$_page" | sed 's|},{|}\n{|g' | sed -nE 's|.*'"${_lang}"'.*embed_url":"([^"]+)".*|\1|p' | sed 's|\\/|/|g' | head -n 1)"
-    [ -z "$_embed" ] && return 1
-    _embed_page="$(anidb_curl "$_embed")"
-    _m3u8_master="$(printf "%s" "$_embed_page" | sed -nE "s|.*file: '([^']*)'.*|\1|p" | head -n 1)"
-    anidb_curl "${_m3u8_master}" | sed 's|^#EXT-X-STREAM.*x||g; s|,.*|p|g; /^#/d; $!N; s|\n| >|;/EXT-X-I-FRAME/d'
+# extract the individual m3u8 links (and default subtitle track, as a "SUB\t<url>" line) from the embed's own source-resolution API
+yomi_m3u8() {
+    _embed="${yomi_embed_base}/embed/ani/${anime_id}/${1}/${2}"
+    _embed_page="$(yomi_curl "$_embed")"
+    _src_path="$(printf "%s" "$_embed_page" | sed -nE "s|.*sourcesUrl = '([^']+)'.*|\1|p")"
+    [ -z "$_src_path" ] && return 1
+    _sources="$(yomi_curl -H "Referer: ${_embed}" "${yomi_embed_base}${_src_path}")"
+    _m3u8_master="$(printf "%s" "$_sources" | sed -nE 's|.*"sources":\[\{"file":"([^"]+)".*|\1|p')"
+    [ -z "$_m3u8_master" ] && return 1
+    case "$_m3u8_master" in
+        http*) ;;
+        *) _m3u8_master="${yomi_embed_base}${_m3u8_master}" ;;
+    esac
+    _tracks="$(printf "%s" "$_sources" | sed -nE 's|.*"tracks":\[([^]]*)\].*|\1|p')"
+    _sub_track="$(printf "%s" "$_tracks" | sed 's|},{|}\n{|g' | grep '"default":true' | head -n 1 | sed -nE 's|.*"file":"([^"]+)".*|\1|p')"
+    [ -z "$_sub_track" ] && _sub_track="$(printf "%s" "$_tracks" | sed 's|},{|}\n{|g' | head -n 1 | sed -nE 's|.*"file":"([^"]+)".*|\1|p')"
+    if [ -n "$_sub_track" ]; then
+        case "$_sub_track" in
+            http*) ;;
+            *) _sub_track="${yomi_embed_base}${_sub_track}" ;;
+        esac
+        printf "SUB\t%s\n" "$_sub_track"
+    fi
+    yomi_curl "${_m3u8_master}" | sed 's|^#EXT-X-STREAM.*x||g; s|,.*|p|g; /^#/d; $!N; s|\n| >|;/EXT-X-I-FRAME/d'
 }
 
 # select the quality according to the setting
@@ -208,9 +244,17 @@ select_quality() {
 
 # gets embed url, collects direct links and selects one with desired quality into $episode
 get_video_link() {
-    links=$(anidb_m3u8 "$ep_no" "$mode" | sort -g -r -s)
+    _raw="$(yomi_m3u8 "$ep_no" "$mode")"
+    _sub_url="$(printf "%s" "$_raw" | sed -nE 's|^SUB\t(.*)|\1|p')"
+    # download subs locally: some players (eg. IINA) don't fetch remote --sub-file urls themselves
+    sub_track=""
+    if [ -n "$_sub_url" ]; then
+        yomi_curl "$_sub_url" >"$subfile"
+        [ -s "$subfile" ] && sub_track="$subfile"
+    fi
+    links=$(printf "%s" "$_raw" | grep -v '^SUB	' | sort -g -r -s)
     [ -z "$links" ] && die "No sources found for $mode!"
-    info "anidb.app links fetched"
+    info "yomi.to links fetched"
     select_quality "$quality"
     # should never trigger but just in case
     if printf "%s" "$ep_list" | grep -q "^$ep_no$"; then
@@ -275,7 +319,7 @@ backup_old_hist() {
 }
 
 process_hist_entry() {
-    ep_list=$(anidb_episodes "$anime_id" | cut -f 2)
+    ep_list=$(yomi_episodes "$anime_id")
     ep_no=$(printf "%s" "$ep_list" | sed -n "/^${ep_no}$/{n;p;}") 2>/dev/null
     [ -n "$ep_no" ] && printf "%s\t%s - episode %s\n" "$anime_id" "$anime_title" "$ep_no"
 }
@@ -305,6 +349,9 @@ play_episode() {
     [ "$log_episode" = 1 ] && [ "$player_function" != "debug" ] && [ "$player_function" != "download" ] && command -v logger >/dev/null && logger -t ani-cli "${anime_title} ${ep_no}"
     [ "$skip_intro" = 1 ] && skip_flag="$(ani-skip -i "$mal_id" -e "$canon_ep_no")"
     [ -z "$video_link" ] && get_video_link
+    sub_flag=""
+    iina_sub_tail=""
+    [ -n "$sub_track" ] && sub_flag="--sub-file=$sub_track" && iina_sub_tail="-- --sub-file=$sub_track"
     # wait for the previous player to close (in range selection)
     wait
     # shellcheck disable=SC2086
@@ -312,25 +359,28 @@ play_episode() {
         debug) printf "All links:\n%s\nSelected link:\n%s\n" "$links" "$video_link" ;;
         android_mpv) nohup am start --user 0 -a android.intent.action.VIEW -d "$video_link" -n is.xyz.mpv/.MPVActivity -e "title" "${anime_title} Episode ${ep_no}" $player_extra_flags >/dev/null 2>&1 & ;;
         android_vlc) nohup am start --user 0 -a android.intent.action.VIEW -d "$video_link" -n org.videolan.vlc/org.videolan.vlc.gui.video.VideoPlayerActivity -e "title" "${anime_title} Episode ${ep_no}" $player_extra_flags >/dev/null 2>&1 & ;;
-        "$HOME"/.local/share/flatpak/app/io.mpv/Mpv/) flatpak run io.mpv.Mpv $skip_flag $player_extra_flags --force-media-title="${anime_title} Episode ${ep_no}" "$video_link" >/dev/null 2>&1 & ;;
+        "$HOME"/.local/share/flatpak/app/io.mpv/Mpv/) flatpak run io.mpv.Mpv $skip_flag $sub_flag $player_extra_flags --force-media-title="${anime_title} Episode ${ep_no}" "$video_link" >/dev/null 2>&1 & ;;
         *mpv*)
             if [ "$no_detach" = 0 ]; then
-                nohup $player_function $skip_flag $player_extra_flags --force-media-title="${anime_title} Episode ${ep_no}" "$video_link" >/dev/null 2>&1 &
+                nohup $player_function $skip_flag $sub_flag $player_extra_flags --force-media-title="${anime_title} Episode ${ep_no}" "$video_link" >/dev/null 2>&1 &
             else
-                $player_function $skip_flag $player_extra_flags --force-media-title="${anime_title} Episode ${ep_no}" "$video_link"
+                $player_function $skip_flag $sub_flag $player_extra_flags --force-media-title="${anime_title} Episode ${ep_no}" "$video_link"
                 mpv_exitcode=$?
                 [ "$exit_after_play" = 1 ] && [ -z "$_range" ] && exit "$mpv_exitcode"
             fi
             ;;
         *iina*)
+            # sub-file is a CLI-parser alias in mpv (expands to appending the sub-files list), not a
+            # real option/property - iina-cli's "--mpv-*" passthrough sets properties directly and
+            # silently drops it, so it has to go after "--" where iina-cli forwards to mpv's own parser
             if pgrep -f "IINA" >/dev/null 2>&1; then
                 # omit --keep-running when an IINA instance exists to prevent hanging
-                nohup $player_function $player_extra_flags --no-stdin --mpv-force-media-title="${anime_title} Episode ${ep_no}" "$video_link" >/dev/null 2>&1 &
+                nohup $player_function $player_extra_flags --no-stdin --mpv-force-media-title="${anime_title} Episode ${ep_no}" "$video_link" $iina_sub_tail >/dev/null 2>&1 &
             else
-                nohup $player_function $player_extra_flags --no-stdin --keep-running --mpv-force-media-title="${anime_title} Episode ${ep_no}" "$video_link" >/dev/null 2>&1 &
+                nohup $player_function $player_extra_flags --no-stdin --keep-running --mpv-force-media-title="${anime_title} Episode ${ep_no}" "$video_link" $iina_sub_tail >/dev/null 2>&1 &
             fi
             ;;
-        *vlc*) nohup $player_function $player_extra_flags --play-and-exit --meta-title="${anime_title} Episode ${ep_no}" "$video_link" >/dev/null 2>&1 & ;;
+        *vlc*) nohup $player_function $player_extra_flags --play-and-exit $sub_flag --meta-title="${anime_title} Episode ${ep_no}" "$video_link" >/dev/null 2>&1 & ;;
         *yncpla*) nohup $player_function $player_extra_flags "$video_link" -- --force-media-title="${anime_title} Episode ${ep_no}" >/dev/null 2>&1 & ;;
         download) "$player_function" "$video_link" "${anime_title} Episode ${ep_no}" $player_extra_flags ;;
         catt) nohup catt cast $player_extra_flags "$video_link" >/dev/null 2>&1 & ;;
@@ -378,12 +428,11 @@ play() {
 # MAIN
 
 # setup
-base_api="https://anidb.app"
-search_api="${base_api}/browse?q=%s"
-# search_api_alt="${base_api}/search/suggestions?q=%s"
-desc_api="${base_api}/anime/%s"
-episodes_api="${base_api}/api/frontend/anime/%s/episodes"
-m3u8_api="${base_api}/api/frontend/episode/%s/languages"
+anilist_api="https://graphql.anilist.co"
+yomi_embed_base="https://cdn.4animo.xyz"
+search_query='{"query":"query($search:String,$page:Int,$perPage:Int){Page(page:$page,perPage:$perPage){media(search:$search,type:ANIME,isAdult:false,sort:SEARCH_MATCH){id title{userPreferred}}}}","variables":{"search":"%s","page":1,"perPage":20}}'
+desc_query='{"query":"query($id:Int){Media(id:$id,type:ANIME){idMal relations{edges{relationType(version:2) node{id title{userPreferred} type}}}}}","variables":{"id":%s}}'
+episodes_query='{"query":"query($id:Int){Media(id:$id,type:ANIME){episodes nextAiringEpisode{episode}}}","variables":{"id":%s}}'
 
 ciphers='ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305'
 tls13_ciphers='TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256'
@@ -427,6 +476,7 @@ hist_dir="${ANI_CLI_HIST_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/ani-cli}"
 [ ! -d "$hist_dir" ] && mkdir -p "$hist_dir"
 histfile="$hist_dir/ani-hsts"
 [ ! -f "$histfile" ] && : >"$histfile"
+subfile="${TMPDIR:-/tmp}/ani-cli-sub-$$.vtt"
 
 source="${ANI_CLI_DEFAULT_SOURCE:-search}"
 branch="${ANI_CLI_BRANCH:-master}"
@@ -440,6 +490,31 @@ while [ $# -gt 0 ]; do
                 *ish*) player_function="iSH" ;;
                 *) player_function="vlc" ;;
             esac
+            ;;
+        -p | --player)
+            [ $# -lt 2 ] && die "missing argument!"
+            case "$2" in
+                mpv)
+                    case "$(uname -a | cut -d " " -f 1,3-)" in
+                        *ndroid*) player_function="android_mpv" ;;
+                        MINGW* | *WSL2*) player_function="mpv.exe" ;;
+                        *) player_function="mpv" ;;
+                    esac
+                    ;;
+                vlc)
+                    case "$(uname -a | cut -d " " -f 1,3-)" in
+                        *ndroid*) player_function="android_vlc" ;;
+                        MINGW* | *WSL2*) player_function="vlc.exe" ;;
+                        *ish*) player_function="iSH" ;;
+                        *) player_function="vlc" ;;
+                    esac
+                    ;;
+                iina)
+                    player_function="$(dep_ch_failover "iina,/Applications/IINA.app/Contents/MacOS/iina-cli")" || die 'IINA not found'
+                    ;;
+                *) die "Unknown player '$2' (expected mpv, vlc, or iina)" ;;
+            esac
+            shift
             ;;
         -s | --syncplay)
             case "$(uname -s)" in
@@ -496,7 +571,7 @@ while [ $# -gt 0 ]; do
             branch="${2:-$branch}"
             update_script
             ;;
-        *) query="$(printf "%s" "$query $1" | sed 's|^ ||;s| |+|g')" ;;
+        *) query="$(printf "%s" "$query $1" | sed 's|^ ||')" ;;
     esac
     shift
 done
@@ -532,9 +607,8 @@ case "$source" in
         [ -z "${index##*[!0-9]*}" ] || anime_id=$(printf "%s" "$anime_list" | sed -n "${index}p" | cut -f 1)
         [ -z "$anime_id" ] && exit 1
         anime_title=$(printf "%s" "$anime_list" | grep "^$anime_id	" | cut -f 2 | sed 's| - episode.*||')
-        anidb_desc "$anime_id" || true
-        episode_maps="$(anidb_episodes "$anime_id")"
-        ep_list="$(printf "%s" "$episode_maps" | cut -f 2)"
+        yomi_desc "$anime_id" || true
+        ep_list="$(yomi_episodes "$anime_id")"
         ep_no=$(printf "%s" "$anime_list" | grep "^$anime_id	" | sed -nE 's/.*- episode (.+)$/\1/p')
         ;;
     *)
@@ -549,18 +623,15 @@ case "$source" in
         # for checking new releases by specifying anime name
         [ "$source" = "nextep" ] && time_until_next_ep "$query"
 
-        query=$(printf "%s" "$query" | sed 's| |+|g')
-
-        anime_list=$(anidb_search "$query")
+        anime_list=$(yomi_search "$query")
         [ -z "$anime_list" ] && die "No results found!"
         [ "$index" -eq "$index" ] 2>/dev/null && result=$(printf "%s" "$anime_list" | sed -n "${index}p")
         [ -z "$index" ] && result=$(printf "%s" "$anime_list" | nl -w 2 | sed 's/^[[:space:]]//' | nth "Select anime: ")
         [ -z "$result" ] && die "Invalid anime selection"
         anime_title="$(printf "%s" "$result" | cut -f 2)"
         anime_id="$(printf "%s" "$result" | cut -f 1)"
-        anidb_desc "$anime_id" || true
-        episode_maps="$(anidb_episodes "$anime_id")"
-        ep_list="$(printf '%s' "$episode_maps" | cut -f 2)"
+        yomi_desc "$anime_id" || true
+        ep_list="$(yomi_episodes "$anime_id")"
         [ -z "$ep_no" ] && ep_no=$(printf "%s" "$ep_list" | nth "Select episode: " "$menu_multi_flag")
         [ -z "$ep_no" ] && die "Invalid episode selection"
         ;;
@@ -587,9 +658,8 @@ while cmd=$(printf "next\nreplay\nprevious\nselect$seasons_option\nchange_qualit
             [ -z "$new_anime" ] && die "Invalid season selection"
             anime_title="$(printf "%s" "$new_anime" | cut -f 2)"
             anime_id="$(printf "%s" "$new_anime" | cut -f 1)"
-            anidb_desc "$anime_id" || true
-            episode_maps="$(anidb_episodes "$anime_id")"
-            ep_list="$(printf '%s' "$episode_maps" | cut -f 2)"
+            yomi_desc "$anime_id" || true
+            ep_list="$(yomi_episodes "$anime_id")"
             ep_no=$(printf "%s" "$ep_list" | nth "Select episode: " "$menu_multi_flag")
             [ -z "$ep_no" ] && die "Invalid episode selection"
             ;;
