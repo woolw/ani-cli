@@ -1,6 +1,6 @@
 #!/bin/sh
 
-version_number="2026-09-07T190212"
+version_number="2026-09-25T193532"
 
 # UI
 
@@ -69,6 +69,8 @@ help_info() {
         Use VLC to play the video
       -p, --player
         Specify the player to use (mpv, vlc, or iina)
+      -P, --provider
+        Specify the video source: yomi, hianime, or auto (default: try yomi, fall back to hianime)
       -V, --version
         Show the version of the script
       -h, --help
@@ -230,6 +232,75 @@ yomi_m3u8() {
     yomi_curl "${_m3u8_master}" | sed 's|^#EXT-X-STREAM.*x||g; s|,.*|p|g; /^#/d; $!N; s|\n| >|;/EXT-X-I-FRAME/d'
 }
 
+# GNU, BSD and openssl spell base64 decoding differently
+b64_decode() {
+    printf "%s\n" "$1" | base64 -d 2>/dev/null || printf "%s\n" "$1" | base64 -D 2>/dev/null || printf "%s\n" "$1" | openssl base64 -d -A 2>/dev/null
+}
+
+# hianime.at's embed page ships its config as base64(json XOR "otaku-embed-v1"), this prints the json.
+# runs in a subshell so the key bytes can live in the positional parameters and rotate with shift.
+deobfuscate_blob() (
+    _bytes="$(b64_decode "$1" | od -v -An -tu1)"
+    set -- 111 116 97 107 117 45 101 109 98 101 100 45 118 49
+    _output=""
+    for _byte in $_bytes; do
+        _char=$((_byte ^ $1))
+        _output="${_output}\\0$((_char / 64))$(((_char / 8) % 8))$((_char % 8))"
+        set -- "$@" "$1"
+        shift
+    done
+    printf "%b" "$_output"
+)
+
+# hianime.at fallback (only used when yomi.to has no sources): search by title, no interactive
+# selection - just take the closest match. format is (slug \t name)
+hianime_search() {
+    #shellcheck disable=SC2059
+    _page="$(yomi_curl "$(printf "$hianime_search_api" "$1")")" || return 1
+    printf "%s" "$_page" | sed '/id="main-sidebar"/,$d' | tr '\n' ' ' | sed 's|<div class="film-detail">|\n<div class="film-detail">|g' |
+        sed -nE 's|.*<h3 class="film-name">[[:space:]]*<a href="[^"]*/([^"/]*)"[[:space:]]*title="([^"]*)".*|\1\t\2|p' |
+        sed -e "s|&#039;|'|g" -e 's|&quot;|"|g' -e "s|&amp;|\&|g"
+}
+
+# get hianime's episode id list for the given slug. format is (id \t ep_no)
+hianime_episodes() {
+    #shellcheck disable=SC2059
+    _page="$(yomi_curl "$(printf "$hianime_episodes_api" "${1##*-}")")" || return 1
+    printf "%s" "$_page" | sed 's|\\||g; s|ep-item|\nep-item|g' |
+        sed -nE "s|.*data-number=\"([^\"]*)\".*data-id=\"([0-9]+)\".*/watch/${1}[?]ep=.*|\\2\\t\\1|p"
+}
+
+# resolves episode $1 in mode $2 via hianime.at, since yomi.to had no sources for it. hianime relabels
+# which named server implements the deobfuscatable embed from time to time, so instead of trusting a
+# server name, this tries every server hianime lists for the mode until one actually deobfuscates to a
+# real m3u8. sets links, refr (the CDN wants this as Referer) and _hi_sub_url (may be empty) on success.
+hianime_fallback() {
+    _hi_query="$(printf "%s" "$anime_title" | sed 's| |+|g; s|&|%26|g; s|#|%23|g')"
+    _hi_result="$(hianime_search "$_hi_query" | head -n 1)" || return 1
+    [ -z "$_hi_result" ] && return 1
+    _hi_slug="$(printf "%s" "$_hi_result" | cut -f 1)"
+    _hi_epmap="$(hianime_episodes "$_hi_slug")" || return 1
+    _hi_epid="$(printf "%s" "$_hi_epmap" | sed -nE "s|^([0-9]+)\t${1}$|\1|p")"
+    [ -z "$_hi_epid" ] && return 1
+    _hi_servers="$(yomi_curl "$(printf "$hianime_servers_api" "$_hi_epid")" | sed 's|\\"|"|g; s|server-item|\nserver-item|g')"
+    _hi_hashes="$(printf "%s\n" "$_hi_servers" | sed -nE 's|.*data-type="'"$2"'"[^>]*data-hash="([^"]*)".*|\1|p')"
+    _hi_master=""
+    for _hi_hash in $_hi_hashes; do
+        _hi_embed="$(b64_decode "$_hi_hash")"
+        [ -z "$_hi_embed" ] && continue
+        refr="$(printf "%s" "$_hi_embed" | sed -E 's|^(https?://[^/]*).*|\1/|')"
+        _hi_blob="$(yomi_curl "$_hi_embed" | sed -nE 's|.*window\.__P="([^"]*)".*|\1|p')"
+        [ -z "$_hi_blob" ] && continue
+        _hi_json="$(deobfuscate_blob "$_hi_blob")"
+        _hi_master="$(printf "%s" "$_hi_json" | sed -nE 's|.*"src":"([^"]*\.m3u8[^"]*)".*|\1|p')"
+        [ -n "$_hi_master" ] && break
+    done
+    [ -z "$_hi_master" ] && return 1
+    _hi_sub_url="$(printf "%s" "$_hi_json" | sed -nE 's|.*"subtitles":\[\{[^}]*"src":"([^"]*\.vtt[^"]*)".*|\1|p')"
+    links="$(yomi_curl -e "$refr" "$_hi_master" | sed 's|^#EXT-X-STREAM.*x||g; s|,.*|p|g; /^#/d; $!N; s|\n| >|;/EXT-X-I-FRAME/d' | sed "\|>https*://|!s|>|>${_hi_master%/*}/|" | sort -g -r -s)"
+    [ -n "$links" ]
+}
+
 # select the quality according to the setting
 select_quality() {
     case "$1" in
@@ -244,17 +315,27 @@ select_quality() {
 
 # gets embed url, collects direct links and selects one with desired quality into $episode
 get_video_link() {
-    _raw="$(yomi_m3u8 "$ep_no" "$mode")"
-    _sub_url="$(printf "%s" "$_raw" | sed -nE 's|^SUB\t(.*)|\1|p')"
+    links=""
+    refr=""
+    _sub_url=""
+    _source_name="yomi.to"
+    if [ "$provider" != "hianime" ]; then
+        _raw="$(yomi_m3u8 "$ep_no" "$mode")"
+        _sub_url="$(printf "%s" "$_raw" | sed -nE 's|^SUB\t(.*)|\1|p')"
+        links=$(printf "%s" "$_raw" | grep -v '^SUB	' | sort -g -r -s)
+    fi
+    if [ -z "$links" ] && [ "$provider" != "yomi" ] && hianime_fallback "$ep_no" "$mode"; then
+        _sub_url="$_hi_sub_url"
+        _source_name="hianime.at"
+    fi
+    [ -z "$links" ] && die "No sources found for $mode!"
     # download subs locally: some players (eg. IINA) don't fetch remote --sub-file urls themselves
     sub_track=""
     if [ -n "$_sub_url" ]; then
-        yomi_curl "$_sub_url" >"$subfile"
+        yomi_curl -e "$refr" "$_sub_url" >"$subfile"
         [ -s "$subfile" ] && sub_track="$subfile"
     fi
-    links=$(printf "%s" "$_raw" | grep -v '^SUB	' | sort -g -r -s)
-    [ -z "$links" ] && die "No sources found for $mode!"
-    info "yomi.to links fetched"
+    info "$_source_name links fetched"
     select_quality "$quality"
     # should never trigger but just in case
     if printf "%s" "$ep_list" | grep -q "^$ep_no$"; then
@@ -341,8 +422,9 @@ update_history() {
 # shellcheck disable=SC2086
 # $1 = video link, $2 = video name, $3 = extra flags
 download() {
-    command -v "yt-dlp" >/dev/null && yt-dlp "$1" --no-skip-unavailable-fragments --fragment-retries infinite -N 16 -o "$download_dir/$2.mp4" $3 && return 0
-    ffmpeg -extension_picky 0 -loglevel error -stats -i "$1" -c copy "$download_dir/$2.mp4" $3
+    [ -n "$sub_track" ] && cp "$sub_track" "$download_dir/$2.vtt"
+    command -v "yt-dlp" >/dev/null && yt-dlp ${refr:+--referer "$refr"} "$1" --no-skip-unavailable-fragments --fragment-retries infinite -N 16 -o "$download_dir/$2.mp4" $3 && return 0
+    ffmpeg -extension_picky 0 ${refr:+-referer "$refr"} -loglevel error -stats -i "$1" -c copy "$download_dir/$2.mp4" $3
 }
 
 play_episode() {
@@ -352,6 +434,11 @@ play_episode() {
     sub_flag=""
     iina_sub_tail=""
     [ -n "$sub_track" ] && sub_flag="--sub-file=$sub_track" && iina_sub_tail="-- --sub-file=$sub_track"
+    # refr is only set when hianime.at's fallback was used - yomi.to's CDN doesn't need it
+    referrer_flag=""
+    iina_referrer_flag=""
+    vlc_referrer_flag=""
+    [ -n "$refr" ] && referrer_flag="--referrer=$refr" && iina_referrer_flag="--mpv-referrer=$refr" && vlc_referrer_flag="--http-referrer=$refr"
     # wait for the previous player to close (in range selection)
     wait
     # shellcheck disable=SC2086
@@ -359,12 +446,12 @@ play_episode() {
         debug) printf "All links:\n%s\nSelected link:\n%s\n" "$links" "$video_link" ;;
         android_mpv) nohup am start --user 0 -a android.intent.action.VIEW -d "$video_link" -n is.xyz.mpv/.MPVActivity -e "title" "${anime_title} Episode ${ep_no}" $player_extra_flags >/dev/null 2>&1 & ;;
         android_vlc) nohup am start --user 0 -a android.intent.action.VIEW -d "$video_link" -n org.videolan.vlc/org.videolan.vlc.gui.video.VideoPlayerActivity -e "title" "${anime_title} Episode ${ep_no}" $player_extra_flags >/dev/null 2>&1 & ;;
-        "$HOME"/.local/share/flatpak/app/io.mpv/Mpv/) flatpak run io.mpv.Mpv $skip_flag $sub_flag $player_extra_flags --force-media-title="${anime_title} Episode ${ep_no}" "$video_link" >/dev/null 2>&1 & ;;
+        "$HOME"/.local/share/flatpak/app/io.mpv/Mpv/) flatpak run io.mpv.Mpv $skip_flag $sub_flag $referrer_flag $player_extra_flags --force-media-title="${anime_title} Episode ${ep_no}" "$video_link" >/dev/null 2>&1 & ;;
         *mpv*)
             if [ "$no_detach" = 0 ]; then
-                nohup $player_function $skip_flag $sub_flag $player_extra_flags --force-media-title="${anime_title} Episode ${ep_no}" "$video_link" >/dev/null 2>&1 &
+                nohup $player_function $skip_flag $sub_flag $referrer_flag $player_extra_flags --force-media-title="${anime_title} Episode ${ep_no}" "$video_link" >/dev/null 2>&1 &
             else
-                $player_function $skip_flag $sub_flag $player_extra_flags --force-media-title="${anime_title} Episode ${ep_no}" "$video_link"
+                $player_function $skip_flag $sub_flag $referrer_flag $player_extra_flags --force-media-title="${anime_title} Episode ${ep_no}" "$video_link"
                 mpv_exitcode=$?
                 [ "$exit_after_play" = 1 ] && [ -z "$_range" ] && exit "$mpv_exitcode"
             fi
@@ -375,13 +462,13 @@ play_episode() {
             # silently drops it, so it has to go after "--" where iina-cli forwards to mpv's own parser
             if pgrep -f "IINA" >/dev/null 2>&1; then
                 # omit --keep-running when an IINA instance exists to prevent hanging
-                nohup $player_function $player_extra_flags --no-stdin --mpv-force-media-title="${anime_title} Episode ${ep_no}" "$video_link" $iina_sub_tail >/dev/null 2>&1 &
+                nohup $player_function $iina_referrer_flag $player_extra_flags --no-stdin --mpv-force-media-title="${anime_title} Episode ${ep_no}" "$video_link" $iina_sub_tail >/dev/null 2>&1 &
             else
-                nohup $player_function $player_extra_flags --no-stdin --keep-running --mpv-force-media-title="${anime_title} Episode ${ep_no}" "$video_link" $iina_sub_tail >/dev/null 2>&1 &
+                nohup $player_function $iina_referrer_flag $player_extra_flags --no-stdin --keep-running --mpv-force-media-title="${anime_title} Episode ${ep_no}" "$video_link" $iina_sub_tail >/dev/null 2>&1 &
             fi
             ;;
-        *vlc*) nohup $player_function $player_extra_flags --play-and-exit $sub_flag --meta-title="${anime_title} Episode ${ep_no}" "$video_link" >/dev/null 2>&1 & ;;
-        *yncpla*) nohup $player_function $player_extra_flags "$video_link" -- --force-media-title="${anime_title} Episode ${ep_no}" >/dev/null 2>&1 & ;;
+        *vlc*) nohup $player_function $vlc_referrer_flag $player_extra_flags --play-and-exit $sub_flag --meta-title="${anime_title} Episode ${ep_no}" "$video_link" >/dev/null 2>&1 & ;;
+        *yncpla*) nohup $player_function $player_extra_flags "$video_link" -- $referrer_flag --force-media-title="${anime_title} Episode ${ep_no}" >/dev/null 2>&1 & ;;
         download) "$player_function" "$video_link" "${anime_title} Episode ${ep_no}" $player_extra_flags ;;
         catt) nohup catt cast $player_extra_flags "$video_link" >/dev/null 2>&1 & ;;
         iSH)
@@ -434,6 +521,12 @@ search_query='{"query":"query($search:String,$page:Int,$perPage:Int){Page(page:$
 desc_query='{"query":"query($id:Int){Media(id:$id,type:ANIME){idMal relations{edges{relationType(version:2) node{id title{userPreferred} type}}}}}","variables":{"id":%s}}'
 episodes_query='{"query":"query($id:Int){Media(id:$id,type:ANIME){episodes nextAiringEpisode{episode}}}","variables":{"id":%s}}'
 
+# hianime.at is only used as a fallback when yomi.to has no sources for an episode
+hianime_base="https://hianime.at"
+hianime_search_api="${hianime_base}/search?keyword=%s"
+hianime_episodes_api="${hianime_base}/api/theme/episode/list/%s"
+hianime_servers_api="${hianime_base}/api/theme/episode/servers?episodeId=%s"
+
 ciphers='ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305'
 tls13_ciphers='TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256'
 agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -442,6 +535,7 @@ mode="${ANI_CLI_MODE:-sub}"
 download_dir="${ANI_CLI_DOWNLOAD_DIR:-.}"
 log_episode="${ANI_CLI_LOG:-1}"
 quality="${ANI_CLI_QUALITY:-best}"
+provider="${ANI_CLI_PROVIDER:-auto}"
 
 curl_exe=$(dep_ch_failover "curl_firefox135,curl_chrome136,curl_chrome116,curl_ff117,curl") || die "Program curl not found"
 
@@ -513,6 +607,14 @@ while [ $# -gt 0 ]; do
                     player_function="$(dep_ch_failover "iina,/Applications/IINA.app/Contents/MacOS/iina-cli")" || die 'IINA not found'
                     ;;
                 *) die "Unknown player '$2' (expected mpv, vlc, or iina)" ;;
+            esac
+            shift
+            ;;
+        -P | --provider)
+            [ $# -lt 2 ] && die "missing argument!"
+            case "$2" in
+                yomi | hianime | auto) provider="$2" ;;
+                *) die "Unknown provider '$2' (expected yomi, hianime, or auto)" ;;
             esac
             shift
             ;;
