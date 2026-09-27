@@ -1,6 +1,6 @@
 #!/bin/sh
 
-version_number="2026-09-25T193532"
+version_number="2026-09-28T015807"
 
 # UI
 
@@ -206,7 +206,19 @@ yomi_episodes() {
     done
 }
 
-# extract the individual m3u8 links (and default subtitle track, as a "SUB\t<url>" line) from the embed's own source-resolution API
+# picks the english caption track out of a newline-separated list of track objects read from stdin, and
+# prints its url. both backends list every language they have and mark one of them "default":true, but
+# that default is whatever the uploader happened to set (often Chinese or Vietnamese), so an explicit
+# english match has to come first. $1 is the object's url field name (yomi: file, hianime: src).
+pick_sub_url() {
+    _objs="$(grep -v '"kind":"thumbnails"')"
+    _pick="$(printf "%s\n" "$_objs" | grep -E '"lang":"en"|"label":"[Ee]nglish' | head -n 1)"
+    [ -z "$_pick" ] && _pick="$(printf "%s\n" "$_objs" | grep '"default":true' | head -n 1)"
+    [ -z "$_pick" ] && _pick="$(printf "%s\n" "$_objs" | head -n 1)"
+    printf "%s" "$_pick" | sed -nE "s|.*\"$1\":\"([^\"]+)\".*|\1|p"
+}
+
+# extract the individual m3u8 links (and the english subtitle track, as a "SUB\t<url>" line) from the embed's own source-resolution API
 yomi_m3u8() {
     _embed="${yomi_embed_base}/embed/ani/${anime_id}/${1}/${2}"
     _embed_page="$(yomi_curl "$_embed")"
@@ -220,8 +232,7 @@ yomi_m3u8() {
         *) _m3u8_master="${yomi_embed_base}${_m3u8_master}" ;;
     esac
     _tracks="$(printf "%s" "$_sources" | sed -nE 's|.*"tracks":\[([^]]*)\].*|\1|p')"
-    _sub_track="$(printf "%s" "$_tracks" | sed 's|},{|}\n{|g' | grep '"default":true' | head -n 1 | sed -nE 's|.*"file":"([^"]+)".*|\1|p')"
-    [ -z "$_sub_track" ] && _sub_track="$(printf "%s" "$_tracks" | sed 's|},{|}\n{|g' | head -n 1 | sed -nE 's|.*"file":"([^"]+)".*|\1|p')"
+    _sub_track="$(printf "%s" "$_tracks" | sed 's|},{|}\n{|g' | pick_sub_url file)"
     if [ -n "$_sub_track" ]; then
         case "$_sub_track" in
             http*) ;;
@@ -296,7 +307,7 @@ hianime_fallback() {
         [ -n "$_hi_master" ] && break
     done
     [ -z "$_hi_master" ] && return 1
-    _hi_sub_url="$(printf "%s" "$_hi_json" | sed -nE 's|.*"subtitles":\[\{[^}]*"src":"([^"]*\.vtt[^"]*)".*|\1|p')"
+    _hi_sub_url="$(printf "%s" "$_hi_json" | sed -nE 's|.*"subtitles":\[([^]]*)\].*|\1|p' | sed 's|},{|}\n{|g' | pick_sub_url src)"
     links="$(yomi_curl -e "$refr" "$_hi_master" | sed 's|^#EXT-X-STREAM.*x||g; s|,.*|p|g; /^#/d; $!N; s|\n| >|;/EXT-X-I-FRAME/d' | sed "\|>https*://|!s|>|>${_hi_master%/*}/|" | sort -g -r -s)"
     [ -n "$links" ]
 }
@@ -443,7 +454,7 @@ play_episode() {
     wait
     # shellcheck disable=SC2086
     case "$player_function" in
-        debug) printf "All links:\n%s\nSelected link:\n%s\n" "$links" "$video_link" ;;
+        debug) printf "All links:\n%s\nSelected link:\n%s\nSubtitle: %s\n" "$links" "$video_link" "${_sub_url:-none}" ;;
         android_mpv) nohup am start --user 0 -a android.intent.action.VIEW -d "$video_link" -n is.xyz.mpv/.MPVActivity -e "title" "${anime_title} Episode ${ep_no}" $player_extra_flags >/dev/null 2>&1 & ;;
         android_vlc) nohup am start --user 0 -a android.intent.action.VIEW -d "$video_link" -n org.videolan.vlc/org.videolan.vlc.gui.video.VideoPlayerActivity -e "title" "${anime_title} Episode ${ep_no}" $player_extra_flags >/dev/null 2>&1 & ;;
         "$HOME"/.local/share/flatpak/app/io.mpv/Mpv/) flatpak run io.mpv.Mpv $skip_flag $sub_flag $referrer_flag $player_extra_flags --force-media-title="${anime_title} Episode ${ep_no}" "$video_link" >/dev/null 2>&1 & ;;
