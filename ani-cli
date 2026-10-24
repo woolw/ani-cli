@@ -1,6 +1,6 @@
 #!/bin/sh
 
-version_number="2026-09-28T015807"
+version_number="2026-10-24T173436"
 
 # UI
 
@@ -60,7 +60,9 @@ help_info() {
       -l, --logview
         Show logs
       -s, --syncplay
-        Use Syncplay to watch with friends
+        Use Syncplay to watch with friends (via syncplay-rs)
+      --syncplay-original
+        Use the official Syncplay client instead of syncplay-rs
       -S, --select-nth
         Select nth entry
       -q, --quality
@@ -479,6 +481,13 @@ play_episode() {
             fi
             ;;
         *vlc*) nohup $player_function $vlc_referrer_flag $player_extra_flags --play-and-exit $sub_flag --meta-title="${anime_title} Episode ${ep_no}" "$video_link" >/dev/null 2>&1 & ;;
+        *syncplay-rs)
+            # pass the subtitle's URL rather than the local copy: syncplay-rs shares it (with the
+            # referrer and title) with the rest of the room, so friends get subs without ani-cli
+            srs_sub_flag="$sub_flag"
+            [ -n "$_sub_url" ] && srs_sub_flag="--sub-file=$_sub_url"
+            nohup $player_function $player_extra_flags "$video_link" -- $skip_flag $srs_sub_flag $referrer_flag --force-media-title="${anime_title} Episode ${ep_no}" >/dev/null 2>&1 &
+            ;;
         *yncpla*) nohup $player_function $player_extra_flags "$video_link" -- $referrer_flag --force-media-title="${anime_title} Episode ${ep_no}" >/dev/null 2>&1 & ;;
         download) "$player_function" "$video_link" "${anime_title} Episode ${ep_no}" $player_extra_flags ;;
         catt) nohup catt cast $player_extra_flags "$video_link" >/dev/null 2>&1 & ;;
@@ -630,6 +639,12 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         -s | --syncplay)
+            # syncplay-rs: https://git.woolw.dev/woolw/syncplay-rs (paths must not contain
+            # spaces, $player_function is word-split when the player is launched)
+            player_function="$(dep_ch_failover "syncplay-rs,/run/current-system/sw/bin/syncplay-rs,/etc/profiles/per-user/${USER:-}/bin/syncplay-rs,$HOME/.nix-profile/bin/syncplay-rs,$HOME/.cargo/bin/syncplay-rs")" ||
+                die "syncplay-rs not found. Install it (https://git.woolw.dev/woolw/syncplay-rs) or use --syncplay-original for the official Syncplay client"
+            ;;
+        --syncplay-original)
             case "$(uname -s)" in
                 Darwin*) player_function="/Applications/Syncplay.app/Contents/MacOS/syncplay" ;;
                 MINGW* | *Msys)
