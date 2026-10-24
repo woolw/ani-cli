@@ -1,6 +1,6 @@
 #!/bin/sh
 
-version_number="2026-10-24T173436"
+version_number="2026-10-24T183730"
 
 # UI
 
@@ -72,7 +72,7 @@ help_info() {
       -p, --player
         Specify the player to use (mpv, vlc, or iina)
       -P, --provider
-        Specify the video source: yomi, hianime, or auto (default: try yomi, fall back to hianime)
+        Specify the video source: hianime, yomi, or auto (default: try hianime, fall back to yomi)
       -V, --version
         Show the version of the script
       -h, --help
@@ -331,15 +331,17 @@ get_video_link() {
     links=""
     refr=""
     _sub_url=""
-    _source_name="yomi.to"
-    if [ "$provider" != "hianime" ]; then
+    _source_name="hianime.at"
+    # auto: hianime.at first, yomi.to as the fallback
+    if [ "$provider" != "yomi" ] && hianime_fallback "$ep_no" "$mode"; then
+        _sub_url="$_hi_sub_url"
+    fi
+    if [ -z "$links" ] && [ "$provider" != "hianime" ]; then
+        refr="" # a failed hianime attempt may have set it; yomi.to's CDN doesn't need one
         _raw="$(yomi_m3u8 "$ep_no" "$mode")"
         _sub_url="$(printf "%s" "$_raw" | sed -nE 's|^SUB\t(.*)|\1|p')"
         links=$(printf "%s" "$_raw" | grep -v '^SUB	' | sort -g -r -s)
-    fi
-    if [ -z "$links" ] && [ "$provider" != "yomi" ] && hianime_fallback "$ep_no" "$mode"; then
-        _sub_url="$_hi_sub_url"
-        _source_name="hianime.at"
+        _source_name="yomi.to"
     fi
     [ -z "$links" ] && die "No sources found for $mode!"
     # download subs locally: some players (eg. IINA) don't fetch remote --sub-file urls themselves
@@ -447,7 +449,7 @@ play_episode() {
     sub_flag=""
     iina_sub_tail=""
     [ -n "$sub_track" ] && sub_flag="--sub-file=$sub_track" && iina_sub_tail="-- --sub-file=$sub_track"
-    # refr is only set when hianime.at's fallback was used - yomi.to's CDN doesn't need it
+    # refr is only set when hianime.at was used - yomi.to's CDN doesn't need it
     referrer_flag=""
     iina_referrer_flag=""
     vlc_referrer_flag=""
@@ -634,7 +636,7 @@ while [ $# -gt 0 ]; do
             [ $# -lt 2 ] && die "missing argument!"
             case "$2" in
                 yomi | hianime | auto) provider="$2" ;;
-                *) die "Unknown provider '$2' (expected yomi, hianime, or auto)" ;;
+                *) die "Unknown provider '$2' (expected hianime, yomi, or auto)" ;;
             esac
             shift
             ;;
