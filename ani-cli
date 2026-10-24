@@ -1,6 +1,6 @@
 #!/bin/sh
 
-version_number="2026-10-24T183730"
+version_number="2026-10-24T201114"
 
 # UI
 
@@ -214,7 +214,10 @@ yomi_episodes() {
 # english match has to come first. $1 is the object's url field name (yomi: file, hianime: src).
 pick_sub_url() {
     _objs="$(grep -v '"kind":"thumbnails"')"
-    _pick="$(printf "%s\n" "$_objs" | grep -E '"lang":"en"|"label":"[Ee]nglish' | head -n 1)"
+    # trust labels over "lang": hianime tags every track (Chinese, Thai, ...) as "lang":"en"
+    _pick="$(printf "%s\n" "$_objs" | grep -E '"label":"[Ee]nglish"' | head -n 1)"
+    [ -z "$_pick" ] && _pick="$(printf "%s\n" "$_objs" | grep -E '"label":"[Ee]nglish' | head -n 1)"
+    [ -z "$_pick" ] && _pick="$(printf "%s\n" "$_objs" | grep '"lang":"en"' | head -n 1)"
     [ -z "$_pick" ] && _pick="$(printf "%s\n" "$_objs" | grep '"default":true' | head -n 1)"
     [ -z "$_pick" ] && _pick="$(printf "%s\n" "$_objs" | head -n 1)"
     printf "%s" "$_pick" | sed -nE "s|.*\"$1\":\"([^\"]+)\".*|\1|p"
