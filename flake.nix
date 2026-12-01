@@ -47,7 +47,7 @@
 
           meta = {
             description = "Cli tool to browse and play anime (woolw's patched fork)";
-            homepage = "https://git.woolw.dev/woolw/ani-cli";
+            homepage = "https://github.com/woolw/ani-cli";
             license = pkgs.lib.licenses.gpl3Plus;
             platforms = pkgs.lib.platforms.unix;
             mainProgram = "ani-cli";

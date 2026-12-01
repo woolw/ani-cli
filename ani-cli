@@ -644,10 +644,10 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         -s | --syncplay)
-            # syncplay-rs: https://git.woolw.dev/woolw/syncplay-rs (paths must not contain
+            # syncplay-rs: https://github.com/woolw/syncplay-rs (paths must not contain
             # spaces, $player_function is word-split when the player is launched)
             player_function="$(dep_ch_failover "syncplay-rs,/run/current-system/sw/bin/syncplay-rs,/etc/profiles/per-user/${USER:-}/bin/syncplay-rs,$HOME/.nix-profile/bin/syncplay-rs,$HOME/.cargo/bin/syncplay-rs")" ||
-                die "syncplay-rs not found. Install it (https://git.woolw.dev/woolw/syncplay-rs) or use --syncplay-original for the official Syncplay client"
+                die "syncplay-rs not found. Install it (https://github.com/woolw/syncplay-rs) or use --syncplay-original for the official Syncplay client"
             ;;
         --syncplay-original)
             case "$(uname -s)" in

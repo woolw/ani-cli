@@ -7,17 +7,16 @@ on:
     paths:
       - "ani-cli"
 
+permissions:
+  contents: read
+
 jobs:
   sh-checker:
     name: Shellcheck + Shfmt
-    runs-on: docker
-    container:
-      image: nixos/nix:latest
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Configure Nix
-        run: echo "experimental-features = nix-command flakes" >> /etc/nix/nix.conf
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
 
       - name: shellcheck
         run: nix run nixpkgs#shellcheck -- -s sh -o all -e 2250 ani-cli
@@ -27,27 +26,21 @@ jobs:
 
   check-exec:
     name: Executable Bit
-    runs-on: docker
-    container:
-      image: nixos/nix:latest
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: test -x ./ani-cli
 
   check-no-awk:
     name: No Awk Allowed
-    runs-on: docker
-    container:
-      image: nixos/nix:latest
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: '! grep awk ./ani-cli'
 
   check-no-wget:
     name: No Wget Allowed
-    runs-on: docker
-    container:
-      image: nixos/nix:latest
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: '! grep wget ./ani-cli'
